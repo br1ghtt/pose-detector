@@ -1,5 +1,5 @@
 <div class="wrap">
-  <h2>MediaPipe Pose Landmarker (Web) – Angular</h2>
+  <h2>MediaPipe Pose Landmarker</h2>
 
   <div class="stage">
     <video #video autoplay playsinline muted></video>
@@ -7,14 +7,14 @@
   </div>
 
   <div class="panel">
-    <button (click)="start()" [disabled]="running">Start</button>
-    <button (click)="stop()" [disabled]="!running">Stop</button>
+    <button (click)="start()" [disabled]="moving()">Start</button>
+    <button (click)="stop()" [disabled]="!moving()">Stop</button>
 
     <div class="status">
-      <div><b>Status:</b> {{ status }}</div>
-      <div><b>FPS:</b> {{ fps }}</div>
-      <div><b>Poses:</b> {{ poseCount }}</div>
-      <div><b>Left hip:</b> {{ leftHipText }}</div>
+      <div><b>Status:</b> {{ status() }}</div>
+      <div><b>FPS:</b> {{ fps() }}</div>
+      <div><b>Poses:</b> {{ poseCount() }}</div>
+      <div><b>Left hip:</b> {{ leftHipText() }}</div>
     </div>
   </div>
 </div>

@@ -1,10 +1,14 @@
 import {
   AfterViewInit,
   Component,
+  DestroyRef,
   ElementRef,
   OnDestroy,
   ViewChild,
+  inject,
+  signal,
 } from '@angular/core';
+import { NgZone } from '@angular/core';
 
 import {
   DrawingUtils,
@@ -22,12 +26,16 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
   @ViewChild('video', { static: true }) videoRef!: ElementRef<HTMLVideoElement>;
   @ViewChild('canvas', { static: true }) canvasRef!: ElementRef<HTMLCanvasElement>;
 
-  status = 'Idle';
-  running = false;
+  private zone = inject(NgZone);
+  private destroyRef = inject(DestroyRef);
 
-  fps = 0;
-  poseCount = 0;
-  leftHipText = '-';
+  // ✅ Signals für UI
+  readonly status = signal('Idle');
+  readonly moving = signal(false);
+
+  readonly fps = signal(0);
+  readonly poseCount = signal(0);
+  readonly leftHipText = signal('-');
 
   private poseLandmarker: PoseLandmarker | null = null;
   private stream: MediaStream | null = null;
@@ -35,12 +43,16 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
   private lastTs = 0;
   private drawingUtils: DrawingUtils | null = null;
 
-  // Prefer relative paths in Angular (better with deployments under subpaths)
-  private modelAssetPath = 'assets/mediapipe/models/pose_landmarker_lite.task'; // 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/
-  private wasmPath = 'assets/mediapipe/wasm'; // 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm'
+  // optional: UI-Update throttlen (z.B. nur ~10-20x pro Sekunde)
+  private lastUiTs = 0;
+  private readonly uiEveryMs = 80;
+
+  private modelAssetPath = 'assets/mediapipe/models/pose_landmarker_lite.task';
+  private wasmPath = 'assets/mediapipe/wasm';
 
   async ngAfterViewInit(): Promise<void> {
-    // Do nothing here; wait until we have a video stream to size canvas properly.
+    // nichts: start() macht setup
+    this.destroyRef.onDestroy(() => this.stop());
   }
 
   ngOnDestroy(): void {
@@ -48,18 +60,18 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
   }
 
   async start(): Promise<void> {
-    if (this.running) return;
-    this.running = true;
-    this.status = 'Starting...';
+    if (this.moving()) return;
+
+    this.moving.set(true);
+    this.status.set('Starting...');
 
     try {
       // 1) Load PoseLandmarker once
       if (!this.poseLandmarker) {
-        this.status = 'Loading model (local assets)...';
+        this.status.set('Loading model (local assets)...');
 
         const vision = await FilesetResolver.forVisionTasks(this.wasmPath);
 
-        // Try GPU first, fallback to CPU
         try {
           this.poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
             baseOptions: {
@@ -71,7 +83,6 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
           });
         } catch (gpuErr) {
           console.warn('GPU init failed, falling back to CPU.', gpuErr);
-
           this.poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
             baseOptions: {
               modelAssetPath: this.modelAssetPath,
@@ -84,7 +95,7 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
       }
 
       // 2) Start camera
-      this.status = 'Requesting camera...';
+      this.status.set('Requesting camera...');
       this.stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'user' },
         audio: false,
@@ -93,7 +104,6 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
       const video = this.videoRef.nativeElement;
       video.srcObject = this.stream;
 
-      // Wait until the browser has video data (videoWidth/videoHeight become non-zero)
       await new Promise<void>((resolve) => {
         const onLoadedData = () => {
           video.removeEventListener('loadeddata', onLoadedData);
@@ -106,27 +116,29 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
 
       // 3) Setup canvas and drawing utils
       this.resizeCanvasToVideo();
-
       const canvas = this.canvasRef.nativeElement;
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('Could not get 2D canvas context');
-
       this.drawingUtils = new DrawingUtils(ctx);
 
-      // 4) Start render loop
-      this.status = 'Running';
+      // 4) Start render loop outside Angular (zoneless-friendly)
+      this.status.set('Running');
       this.lastTs = performance.now();
-      this.loop();
+      this.lastUiTs = 0;
+
+      this.zone.runOutsideAngular(() => {
+        this.loop();
+      });
     } catch (err: any) {
       console.error(err);
-      this.status = `Error: ${err?.message ?? err}`;
-      this.running = false;
+      this.status.set(`Error: ${err?.message ?? err}`);
+      this.moving.set(false);
     }
   }
 
   stop(): void {
-    this.running = false;
-    this.status = 'Stopped';
+    this.moving.set(false);
+    this.status.set('Stopped');
 
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
@@ -138,9 +150,9 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
       this.stream = null;
     }
 
-    this.poseCount = 0;
-    this.leftHipText = '-';
-    this.fps = 0;
+    this.poseCount.set(0);
+    this.leftHipText.set('-');
+    this.fps.set(0);
 
     const canvas = this.canvasRef?.nativeElement;
     const ctx = canvas?.getContext('2d');
@@ -148,7 +160,7 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
   }
 
   private loop = (): void => {
-    if (!this.running) return;
+    if (!this.moving()) return;
 
     const video = this.videoRef.nativeElement;
     const canvas = this.canvasRef.nativeElement;
@@ -157,67 +169,47 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
     const drawingUtils = this.drawingUtils;
 
     if (!ctx || !landmarker || !drawingUtils) {
-      this.status = 'Not ready (missing ctx/landmarker)';
-      this.running = false;
+      this.status.set('Not ready (missing ctx/landmarker)');
+      this.moving.set(false);
       return;
     }
 
     const now = performance.now();
     const dt = now - this.lastTs;
     this.lastTs = now;
-    this.fps = Math.round(1000 / Math.max(dt, 1));
 
-    // IMPORTANT: detectForVideo expects a monotonic timestamp (ms)
     const result: PoseLandmarkerResult = landmarker.detectForVideo(video, now);
-    // console.log(result.landmarks)
-    if (result.landmarks?.[0]) {
-      // console.log('LM[0] (first pose) =', result.landmarks[0]);
-      console.log('Left hip (23) =', result.landmarks[0][23]);
-      console.log('Right hip (24) =', result.landmarks[0][24]);
-    }
-
-    // Example to extract relevant feature landmarks
-    // 1) 33 landmarks for person 0
-    const lm = result.landmarks?.[0]; // Landmark[] | undefined
-
-    // 2) From this I could then build new “Feature-Vektors” (z.B. hip, knee, ankle)
-    if (lm) {
-      const idx = {
-        leftHip: 23,
-        rightHip: 24,
-        leftKnee: 25,
-        rightKnee: 26,
-        leftAnkle: 27,
-        rightAnkle: 28,
-      };
-
-      const featureVector = [
-        lm[idx.rightHip].x, lm[idx.rightHip].y, lm[idx.rightHip].z,
-        lm[idx.leftKnee].x, lm[idx.leftKnee].y, lm[idx.leftKnee].z,
-        lm[idx.leftAnkle].x, lm[idx.leftAnkle].y, lm[idx.leftAnkle].z,
-      ];
-
-      // console.log('features', featureVector);
-    }
 
     // Clear overlay
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    this.poseCount = result.landmarks?.length ?? 0;
+    const count = result.landmarks?.length ?? 0;
 
-    if (this.poseCount > 0 && result.landmarks[0]) {
+    if (count > 0 && result.landmarks?.[0]) {
       const landmarks = result.landmarks[0];
 
       drawingUtils.drawConnectors(landmarks, PoseLandmarker.POSE_CONNECTIONS);
       drawingUtils.drawLandmarks(landmarks, { radius: 3 });
 
-      // Left hip index 23
       const leftHip = landmarks[23];
-      this.leftHipText =
+      const hipText =
         `x=${leftHip.x.toFixed(3)}, y=${leftHip.y.toFixed(3)}, ` +
         `vis=${(leftHip.visibility ?? 0).toFixed(2)}`;
+
+      // ✅ UI Updates throttlen, damit Signals nicht 60x/s ballern (optional aber empfohlen)
+      if (now - this.lastUiTs >= this.uiEveryMs) {
+        this.lastUiTs = now;
+        this.fps.set(Math.round(1000 / Math.max(dt, 1)));
+        this.poseCount.set(count);
+        this.leftHipText.set(hipText);
+      }
     } else {
-      this.leftHipText = '-';
+      if (now - this.lastUiTs >= this.uiEveryMs) {
+        this.lastUiTs = now;
+        this.fps.set(Math.round(1000 / Math.max(dt, 1)));
+        this.poseCount.set(0);
+        this.leftHipText.set('-');
+      }
     }
 
     this.rafId = requestAnimationFrame(this.loop);
@@ -228,7 +220,6 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
     const canvas = this.canvasRef?.nativeElement;
     if (!video || !canvas) return;
 
-    // Use actual video pixel dimensions
     const w = video.videoWidth || 1280;
     const h = video.videoHeight || 720;
     canvas.width = w;
