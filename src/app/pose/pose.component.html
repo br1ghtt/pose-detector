@@ -7,8 +7,10 @@
   </div>
 
   <div class="panel">
-    <button (click)="start()" [disabled]="moving()">Start</button>
+    <button (click)="start()" [disabled]="moving()">Start Camera</button>
+    <button (click)="openFilePicker()" [disabled]="moving()">Load Video</button>
     <button (click)="stop()" [disabled]="!moving()">Stop</button>
+    <input #fileInput type="file" accept="video/*" [style.display]="'none'" (change)="onFileSelected($event)" />
 
     <div class="status">
       <div><b>Status:</b> {{ status() }}</div>

@@ -25,25 +25,24 @@ import {
 export class PoseComponent implements AfterViewInit, OnDestroy {
   @ViewChild('video', { static: true }) videoRef!: ElementRef<HTMLVideoElement>;
   @ViewChild('canvas', { static: true }) canvasRef!: ElementRef<HTMLCanvasElement>;
+  @ViewChild('fileInput', { static: true }) fileInputRef!: ElementRef<HTMLInputElement>;
 
   private zone = inject(NgZone);
   private destroyRef = inject(DestroyRef);
 
-  // ✅ Signals für UI
   readonly status = signal('Idle');
   readonly moving = signal(false);
-
   readonly fps = signal(0);
   readonly poseCount = signal(0);
   readonly leftHipText = signal('-');
 
   private poseLandmarker: PoseLandmarker | null = null;
   private stream: MediaStream | null = null;
+  private fileObjectUrl: string | null = null;
   private rafId: number | null = null;
   private lastTs = 0;
   private drawingUtils: DrawingUtils | null = null;
 
-  // optional: UI-Update throttlen (z.B. nur ~10-20x pro Sekunde)
   private lastUiTs = 0;
   private readonly uiEveryMs = 80;
 
@@ -51,7 +50,6 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
   private wasmPath = 'assets/mediapipe/wasm';
 
   async ngAfterViewInit(): Promise<void> {
-    // nichts: start() macht setup
     this.destroyRef.onDestroy(() => this.stop());
   }
 
@@ -61,40 +59,12 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
 
   async start(): Promise<void> {
     if (this.moving()) return;
-
     this.moving.set(true);
     this.status.set('Starting...');
 
     try {
-      // 1) Load PoseLandmarker once
-      if (!this.poseLandmarker) {
-        this.status.set('Loading model (local assets)...');
+      await this.ensureModel();
 
-        const vision = await FilesetResolver.forVisionTasks(this.wasmPath);
-
-        try {
-          this.poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
-            baseOptions: {
-              modelAssetPath: this.modelAssetPath,
-              delegate: 'GPU',
-            },
-            runningMode: 'VIDEO',
-            numPoses: 1,
-          });
-        } catch (gpuErr) {
-          console.warn('GPU init failed, falling back to CPU.', gpuErr);
-          this.poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
-            baseOptions: {
-              modelAssetPath: this.modelAssetPath,
-              delegate: 'CPU',
-            },
-            runningMode: 'VIDEO',
-            numPoses: 1,
-          });
-        }
-      }
-
-      // 2) Start camera
       this.status.set('Requesting camera...');
       this.stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'user' },
@@ -103,35 +73,51 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
 
       const video = this.videoRef.nativeElement;
       video.srcObject = this.stream;
+      video.src = '';
 
-      await new Promise<void>((resolve) => {
-        const onLoadedData = () => {
-          video.removeEventListener('loadeddata', onLoadedData);
-          resolve();
-        };
-        video.addEventListener('loadeddata', onLoadedData);
-      });
-
+      await this.waitForVideoReady(video);
       await video.play();
-
-      // 3) Setup canvas and drawing utils
-      this.resizeCanvasToVideo();
-      const canvas = this.canvasRef.nativeElement;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('Could not get 2D canvas context');
-      this.drawingUtils = new DrawingUtils(ctx);
-
-      // 4) Start render loop outside Angular (zoneless-friendly)
-      this.status.set('Running');
-      this.lastTs = performance.now();
-      this.lastUiTs = 0;
-
-      this.zone.runOutsideAngular(() => {
-        this.loop();
-      });
-    } catch (err: any) {
+      await this.startRenderLoop();
+    } catch (err: unknown) {
       console.error(err);
-      this.status.set(`Error: ${err?.message ?? err}`);
+      this.status.set(`Error: ${err instanceof Error ? err.message : err}`);
+      this.moving.set(false);
+    }
+  }
+
+  openFilePicker(): void {
+    this.fileInputRef.nativeElement.value = '';
+    this.fileInputRef.nativeElement.click();
+  }
+
+  async onFileSelected(event: Event): Promise<void> {
+    const file = (event.target as HTMLInputElement).files?.[0];
+    if (!file) return;
+
+    if (this.moving()) this.stop();
+    this.moving.set(true);
+    this.status.set('Loading video...');
+
+    try {
+      await this.ensureModel();
+
+      if (this.fileObjectUrl) {
+        URL.revokeObjectURL(this.fileObjectUrl);
+      }
+      this.fileObjectUrl = URL.createObjectURL(file);
+
+      const video = this.videoRef.nativeElement;
+      video.srcObject = null;
+      video.src = this.fileObjectUrl;
+
+      await this.waitForVideoReady(video);
+      await video.play();
+      video.addEventListener('ended', () => this.stop(), { once: true });
+
+      await this.startRenderLoop();
+    } catch (err: unknown) {
+      console.error(err);
+      this.status.set(`Error: ${err instanceof Error ? err.message : err}`);
       this.moving.set(false);
     }
   }
@@ -150,6 +136,18 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
       this.stream = null;
     }
 
+    const video = this.videoRef?.nativeElement;
+    if (video) {
+      video.pause();
+      video.srcObject = null;
+      video.src = '';
+    }
+
+    if (this.fileObjectUrl) {
+      URL.revokeObjectURL(this.fileObjectUrl);
+      this.fileObjectUrl = null;
+    }
+
     this.poseCount.set(0);
     this.leftHipText.set('-');
     this.fps.set(0);
@@ -157,6 +155,59 @@ export class PoseComponent implements AfterViewInit, OnDestroy {
     const canvas = this.canvasRef?.nativeElement;
     const ctx = canvas?.getContext('2d');
     if (ctx && canvas) ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }
+
+  private async ensureModel(): Promise<void> {
+    if (this.poseLandmarker) return;
+    this.status.set('Loading model (local assets)...');
+    const vision = await FilesetResolver.forVisionTasks(this.wasmPath);
+    try {
+      this.poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: this.modelAssetPath, delegate: 'GPU' },
+        runningMode: 'VIDEO',
+        numPoses: 1,
+      });
+    } catch (gpuErr) {
+      console.warn('GPU init failed, falling back to CPU.', gpuErr);
+      this.poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: this.modelAssetPath, delegate: 'CPU' },
+        runningMode: 'VIDEO',
+        numPoses: 1,
+      });
+    }
+  }
+
+  private waitForVideoReady(video: HTMLVideoElement): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const onLoaded = () => {
+        video.removeEventListener('loadeddata', onLoaded);
+        video.removeEventListener('error', onError);
+        resolve();
+      };
+      const onError = () => {
+        video.removeEventListener('loadeddata', onLoaded);
+        video.removeEventListener('error', onError);
+        reject(new Error('Failed to load video'));
+      };
+      video.addEventListener('loadeddata', onLoaded);
+      video.addEventListener('error', onError);
+    });
+  }
+
+  private async startRenderLoop(): Promise<void> {
+    this.resizeCanvasToVideo();
+    const canvas = this.canvasRef.nativeElement;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Could not get 2D canvas context');
+    this.drawingUtils = new DrawingUtils(ctx);
+
+    this.status.set('Running');
+    this.lastTs = performance.now();
+    this.lastUiTs = 0;
+
+    this.zone.runOutsideAngular(() => {
+      this.loop();
+    });
   }
 
   private loop = (): void => {
